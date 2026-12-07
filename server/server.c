@@ -199,6 +199,20 @@ static void send_line(int fd, const char *fmt, ...) {
     send(fd, buf, (size_t)n, MSG_NOSIGNAL);
 }
 
+static void send_http_health(int fd) {
+    static const char body[] =
+        "<!doctype html><html lang=\"fr\"><meta charset=\"utf-8\">"
+        "<title>SMALL MAZE</title><body style=\"font-family:sans-serif;background:#07131f;color:#00e6a9\">"
+        "<h1>SMALL MAZE</h1><p>Serveur actif.</p><p>Le client de jeu utilise le protocole TCP.</p>"
+        "</body></html>";
+    char response[sizeof body + 160];
+    int n = snprintf(response, sizeof response,
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     sizeof body - 1, body);
+    if (n > 0) send(fd, response, (size_t)n, MSG_NOSIGNAL);
+}
+
 /* ------------------------------ mots de passe ------------------------------ */
 
 static bool hash_password(const char *pw, char out[crypto_pwhash_STRBYTES]) {
@@ -449,6 +463,14 @@ static void do_login(Client *c, const char *user, const char *pass, bool *quit) 
 static void handle_line(Client *c, char *line, bool *quit) {
     size_t len = strlen(line);
     if (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
+
+    /* Render et un navigateur envoient une requête HTTP sur l'URL publique.
+     * Le jeu reste en TCP texte, mais cette réponse évite un 502 sur le health check. */
+    if (!strncmp(line, "GET ", 4) || !strncmp(line, "HEAD ", 5)) {
+        send_http_health(c->fd);
+        *quit = true;
+        return;
+    }
 
     if (strcmp(line, "PING") == 0) {
         if (c->session_id) session_touch(c);
