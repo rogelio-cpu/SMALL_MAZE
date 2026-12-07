@@ -7,6 +7,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY . .
 RUN make -B bin/server
+RUN mkdir -p /var/data
 
 ENV PORT=10000
 ENV DB_PATH=/tmp/smallmaze.db
