@@ -1,0 +1,124 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[a4paper,margin=2cm]{geometry}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\definecolor{teal}{HTML}{087F8C}
+\definecolor{light}{HTML}{EEF8F8}
+\definecolor{codebg}{HTML}{F1F4F5}
+\hypersetup{colorlinks=true,linkcolor=teal,urlcolor=teal}
+\lstset{basicstyle=\ttfamily\small,backgroundcolor=\color{codebg},frame=single,breaklines=true,columns=fullflexible}
+\title{\textcolor{teal}{SMALL MAZE}\\\large Guide technique -- grandes lignes de conception et de déploiement}
+\author{}
+\date{Projet C / SDL2}
+\begin{document}
+\maketitle
+
+\begin{quote}\textbf{Résumé.} SMALL MAZE est un jeu de labyrinthe graphique connecté. Le client affiche le jeu et collecte uniquement les informations locales autorisées par le joueur. Le serveur centralise les comptes, les sessions, les joueurs connectés et l'historique des parties.\end{quote}
+
+\section{Organisation du projet}
+\begin{lstlisting}
+SMALL_MAZE/
+|- client/vari.c          Jeu SDL2, interface et niveaux
+|- client/net_client.c    Connexion TCP et protocole client
+|- client/net_client.h
+|- server/server.c        Serveur TCP, comptes et base SQLite
+|- bin/                   Executables generes
+|- Makefile               Compilation locale
+|- Dockerfile             Image du serveur pour Render
+`- README.md              Guide d'installation et deploiement
+\end{lstlisting}
+
+\section{Architecture générale}
+Le programme est séparé en deux processus :
+\begin{itemize}
+\item \textbf{Client SDL2} : fenêtres, menus, labyrinthe, déplacements, collisions, rendu, clavier et consentement utilisateur.
+\item \textbf{Serveur TCP} : authentification, sessions, heartbeat, compteur de joueurs, IP distante, scores et historique.
+\item \textbf{SQLite} : utilisateurs, sessions, scores, parties et informations réseau partagées.
+\end{itemize}
+Le client envoie des commandes texte terminées par \texttt{\\n}. La lecture réseau est non bloquante après l'authentification afin de ne pas figer l'interface SDL.
+
+\section{Démarrage et authentification}
+Le serveur ouvre SQLite, crée les tables nécessaires puis écoute sur un port TCP. Le client initialise SDL2 et affiche l'écran de connexion. Le joueur choisit \textit{LOG IN} ou \textit{SIGN UP}; le serveur vérifie la demande, crée une session et renvoie le nombre de joueurs connectés.
+
+Les mots de passe ne sont jamais enregistrés en clair. Le serveur utilise libsodium et Argon2id via \texttt{crypto\_pwhash\_str}. Les requêtes SQLite utilisent des paramètres liés. Des limites d'essais, un heartbeat et l'expiration des sessions réduisent les risques d'abus.
+
+\begin{quote}\textbf{Limite actuelle :} les échanges TCP ne sont pas chiffrés par TLS. Le projet doit être utilisé sur un réseau de confiance ou évoluer vers TLS/WebSocket avant une exposition publique.\end{quote}
+
+\section{Protocole réseau}
+\begin{center}
+\begin{tabular}{p{0.22\linewidth}p{0.67\linewidth}}
+\toprule
+\textbf{Commande} & \textbf{Rôle} \\
+\midrule
+\texttt{REGISTER} & Créer un compte et ouvrir une session.\\
+\texttt{LOGIN} & Vérifier un compte et ouvrir une session.\\
+\texttt{STATS} & Heartbeat et nombre de joueurs/comptes.\\
+\texttt{INFO} & IP vue par le serveur et informations locales partagées.\\
+\texttt{PLAYERS} & Liste des joueurs actuellement connectés.\\
+\texttt{DEVICE} & MAC et système envoyés après consentement.\\
+\texttt{SCORE} & Enregistrement d'une partie terminée.\\
+\texttt{LOGOUT} & Fermeture propre de la session.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Boucle de jeu et rendu}
+La boucle utilise un pas fixe de 16 ms, soit environ 60 mises à jour par seconde. Les collisions utilisent des rectangles AABB :
+\begin{lstlisting}
+collision = a.x < b.x + b.width && a.x + a.width > b.x
+         && a.y < b.y + b.height && a.y + a.height > b.y;
+\end{lstlisting}
+Le rendu est plus arrondi que la collision : les murs sont dessinés avec des coins arrondis, des ombres et des liserés. Les pièces sont des cercles colorés avec un halo et un reflet. Cette séparation permet de conserver un gameplay fiable tout en améliorant l'apparence.
+
+\section{Progression et niveaux}
+\begin{center}
+\begin{tabular}{p{0.2\linewidth}p{0.52\linewidth}p{0.18\linewidth}}
+\toprule
+\textbf{Niveau} & \textbf{Caractéristiques} & \textbf{Déblocage}\\
+\midrule
+Partie 1 & Initiation, vitesse réduite, cinq vies. & Connexion\\
+Partie 2 & Vitesse élevée, deux vies et chronomètre. & Victoire 1\\
+Partie 3 & Une vie, temps limité et obstacle mobile. & Victoire 2\\
+\bottomrule
+\end{tabular}
+\end{center}
+Le déblocage est géré par l'interface SDL2 : le joueur n'a plus besoin de fournir un niveau au terminal. La couleur, la visière et la vitesse du personnage évoluent également.
+
+\section{Informations réseau et système}
+L'IP affichée est celle que le serveur voit sur la connexion TCP. Avec client et serveur sur la même machine via \texttt{127.0.0.1}, localhost est donc normal. La MAC n'est pas transportée automatiquement par TCP : le client lit l'interface locale, demande une confirmation avec \texttt{M}, puis envoie uniquement l'information acceptée. La touche \texttt{E} ouvre un explorateur limité aux noms et dates des dossiers du Bureau.
+
+\section{Compilation et lancement}
+\begin{lstlisting}[language=bash]
+sudo apt install build-essential libsdl2-dev libsodium-dev libsqlite3-dev pkg-config
+make -B
+
+# Terminal 1
+./bin/server
+
+# Terminal 2
+./bin/vari
+\end{lstlisting}
+
+\section{Déploiement Docker / Render}
+Le \texttt{Dockerfile} installe les dépendances, compile le serveur et utilise la variable \texttt{PORT} fournie par Render. La base peut être placée sur un disque persistant monté sur \texttt{/var/data}.
+\begin{lstlisting}[language=bash]
+docker build -t small-maze-server .
+docker run --rm -p 5555:5555 -e PORT=5555 small-maze-server
+\end{lstlisting}
+Render exige une écoute sur \texttt{0.0.0.0} pour un Web Service. Toutefois, le serveur actuel parle TCP brut, tandis qu'un Web Service Render public expose principalement HTTP. Pour une connexion Internet directe du client SDL, il faut utiliser un VPS/hébergeur TCP ou convertir le protocole en WebSocket/HTTPS.
+
+\section{Évolutions recommandées}
+\begin{itemize}
+\item Ajouter TLS ou WebSocket avant une exposition publique.
+\item Ajouter des tests unitaires pour collisions et validation réseau.
+\item Rendre la progression persistante par utilisateur.
+\item Ajouter un vrai classement dans l'interface.
+\end{itemize}
+
+\bigskip
+\noindent\textit{Document généré pour le projet SMALL MAZE.}
+\end{document}

@@ -1,0 +1,238 @@
+#include "net_client.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define AUTH_TIMEOUT_MS 5000
+
+static void wipe(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+bool net_is_open(const NetClient *n) { return n->fd >= 0; }
+
+static void set_blocking(int fd, bool blocking) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return;
+    fcntl(fd, F_SETFL, blocking ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK));
+}
+
+bool net_connect(NetClient *n, const char *host, int port, int timeout_ms, char *err, size_t errn) {
+    char portStr[16];
+    struct addrinfo hints, *res = NULL;
+    snprintf(portStr, sizeof portStr, "%d", port);
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (getaddrinfo(host, portStr, &hints, &res) != 0 || !res) {
+        snprintf(err, errn, "ADRESSE SERVEUR INTROUVABLE: %s", host);
+        return false;
+    }
+
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        snprintf(err, errn, "ERREUR RESEAU");
+        return false;
+    }
+
+    set_blocking(fd, false);
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+
+    bool ok = (rc == 0);
+    if (rc < 0 && errno == EINPROGRESS) {
+        struct pollfd p = {fd, POLLOUT, 0};
+        if (poll(&p, 1, timeout_ms) == 1) {
+            int soerr = 0;
+            socklen_t sl = sizeof soerr;
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+            ok = (soerr == 0);
+        }
+    }
+    if (!ok) {
+        close(fd);
+        snprintf(err, errn, "SERVEUR INJOIGNABLE (%s:%d)", host, port);
+        return false;
+    }
+
+    set_blocking(fd, true);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    n->fd = fd;
+    n->len = 0;
+    return true;
+}
+
+/* envoie tout le buffer (la socket est bloquante pendant l'authentification) */
+static bool send_all(int fd, const char *data, size_t len) {
+    while (len > 0) {
+        ssize_t w = send(fd, data, len, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        data += w;
+        len -= (size_t)w;
+    }
+    return true;
+}
+
+/* extrait une ligne complete du buffer ; retourne true si une ligne a ete extraite */
+static bool take_line(NetClient *n, char *out, size_t outn) {
+    for (size_t i = 0; i < n->len; i++) {
+        if (n->buf[i] == '\n') {
+            size_t l = i < outn - 1 ? i : outn - 1;
+            memcpy(out, n->buf, l);
+            out[l] = '\0';
+            if (l > 0 && out[l - 1] == '\r') out[l - 1] = '\0';
+            memmove(n->buf, n->buf + i + 1, n->len - i - 1);
+            n->len -= i + 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 1 = ligne lue, 0 = delai depasse, -1 = connexion fermee */
+static int read_line(NetClient *n, char *out, size_t outn, int timeout_ms) {
+    long long deadline = now_ms() + timeout_ms;
+    for (;;) {
+        if (take_line(n, out, outn)) return 1;
+        if (n->len >= sizeof n->buf) n->len = 0;        /* ligne anormalement longue : on repart de zero */
+
+        long long left = deadline - now_ms();
+        if (left <= 0) return 0;
+        struct pollfd p = {n->fd, POLLIN, 0};
+        int pr = poll(&p, 1, (int)left);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) return 0;
+        ssize_t r = recv(n->fd, n->buf + n->len, sizeof n->buf - n->len, 0);
+        if (r <= 0) return -1;
+        n->len += (size_t)r;
+    }
+}
+
+bool net_auth(NetClient *n, bool signup, const char *user, const char *pass,
+              char *name, size_t namen, char *err, size_t errn) {
+    char cmd[128], line[256];
+    int len = snprintf(cmd, sizeof cmd, "%s %s %s\n", signup ? "REGISTER" : "LOGIN", user, pass);
+    if (len <= 0 || (size_t)len >= sizeof cmd) {
+        wipe(cmd, sizeof cmd);
+        snprintf(err, errn, "SAISIE TROP LONGUE");
+        return false;
+    }
+    bool sent = send_all(n->fd, cmd, (size_t)len);
+    wipe(cmd, sizeof cmd);                               /* le mot de passe ne reste pas en memoire */
+    if (!sent) { snprintf(err, errn, "CONNEXION PERDUE"); return false; }
+
+    int r = read_line(n, line, sizeof line, AUTH_TIMEOUT_MS);
+    if (r == 0)  { snprintf(err, errn, "LE SERVEUR NE REPOND PAS"); return false; }
+    if (r < 0)   { snprintf(err, errn, "CONNEXION FERMEE PAR LE SERVEUR"); return false; }
+
+    int online = 0, registered = 0;
+    char who[64] = "";
+    if (sscanf(line, "OK %d %d %63s", &online, &registered, who) == 3) {
+        n->online = online;
+        n->registered = registered;
+        snprintf(name, namen, "%s", who);
+        set_blocking(n->fd, false);                      /* ensuite, lecture sans bloquer */
+        return true;
+    }
+    if (strncmp(line, "ERR ", 4) == 0) snprintf(err, errn, "%s", line + 4);
+    else                               snprintf(err, errn, "REPONSE INATTENDUE DU SERVEUR");
+    return false;
+}
+
+void net_send_stats(NetClient *n) {
+    if (n->fd < 0) return;
+    send(n->fd, "STATS\n", 6, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
+static bool send_command(NetClient *n, const char *command) {
+    size_t len = strlen(command);
+    return n->fd >= 0 && len < 256 && send(n->fd, command, len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)len;
+}
+
+void net_request_info(NetClient *n) { send_command(n, "INFO\n"); }
+void net_request_players(NetClient *n) { send_command(n, "PLAYERS\n"); }
+
+bool net_send_device_info(NetClient *n, const char *mac, const char *os) {
+    char line[128];
+    if (!mac || !os || strlen(mac) >= 18 || strlen(os) >= 64) return false;
+    int len = snprintf(line, sizeof line, "DEVICE %s %s\n", mac, os);
+    if (len <= 0 || (size_t)len >= sizeof line) return false;
+    if (!send_command(n, line)) return false;
+    snprintf(n->mac, sizeof n->mac, "%s", mac);
+    snprintf(n->os, sizeof n->os, "%s", os);
+    return true;
+}
+
+bool net_send_score(NetClient *n, const char *difficulty, int score, int coins,
+                    unsigned duration_ms, const char *result) {
+    char line[160];
+    if (!difficulty || !result || strlen(difficulty) > 12 || strlen(result) > 8) return false;
+    int len = snprintf(line, sizeof line, "SCORE %s %d %d %u %s\n",
+                       difficulty, score, coins, duration_ms, result);
+    if (len <= 0 || (size_t)len >= sizeof line) return false;
+    return send_command(n, line);
+}
+
+bool net_poll(NetClient *n) {
+    if (n->fd < 0) return false;
+    for (;;) {
+        if (n->len >= sizeof n->buf) n->len = 0;
+        ssize_t r = recv(n->fd, n->buf + n->len, sizeof n->buf - n->len, MSG_DONTWAIT);
+        if (r > 0) { n->len += (size_t)r; continue; }
+        if (r == 0) return false;                         /* le serveur a ferme */
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        return false;
+    }
+    char line[128];
+    while (take_line(n, line, sizeof line)) {
+        int o, g;
+        if (sscanf(line, "STATS %d %d", &o, &g) == 2) {
+            n->online = o;
+            n->registered = g;
+        }
+        char ip[46], mac[18], os[64];
+        if (sscanf(line, "INFO %45s %17s %63s", ip, mac, os) == 3) {
+            snprintf(n->ip, sizeof n->ip, "%s", ip);
+            if (strcmp(mac, "-")) snprintf(n->mac, sizeof n->mac, "%s", mac);
+            snprintf(n->os, sizeof n->os, "%s", os);
+        }
+        if (strncmp(line, "PLAYER ", 7) == 0 && n->player_count < 16) {
+            snprintf(n->players[n->player_count++], sizeof n->players[0], "%.*s",
+                     (int)sizeof n->players[0] - 1, line + 7);
+        }
+        if (!strcmp(line, "PLAYERS BEGIN")) n->player_count = 0;
+    }
+    return true;
+}
+
+void net_close(NetClient *n, bool logout) {
+    if (n->fd >= 0) {
+        if (logout) send(n->fd, "LOGOUT\n", 7, MSG_NOSIGNAL | MSG_DONTWAIT);
+        close(n->fd);
+    }
+    n->fd = -1;
+    n->len = 0;
+}

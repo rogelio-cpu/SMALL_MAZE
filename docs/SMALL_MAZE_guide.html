@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>SMALL MAZE - Guide technique</title>
+<style>
+@page { size: A4; margin: 2cm; }
+body { font-family: Arial, sans-serif; color: #18232d; line-height: 1.45; font-size: 10.5pt; }
+h1 { color: #087f8c; font-size: 25pt; margin-bottom: 4px; }
+h2 { color: #087f8c; border-bottom: 1px solid #b9dadd; padding-bottom: 4px; margin-top: 24px; }
+h3 { color: #235b67; margin-bottom: 3px; }
+.subtitle { color: #52636b; font-size: 13pt; }
+.box { background: #eef8f8; border-left: 4px solid #00a6a6; padding: 10px 14px; margin: 12px 0; }
+code, pre { font-family: "DejaVu Sans Mono", monospace; }
+pre { background: #f1f4f5; border: 1px solid #d5dfe1; padding: 9px; font-size: 8.5pt; white-space: pre-wrap; }
+table { border-collapse: collapse; width: 100%; margin: 8px 0 14px; }
+th, td { border: 1px solid #c8d5d8; padding: 6px; text-align: left; vertical-align: top; }
+th { background: #e5f3f4; }
+.pagebreak { page-break-before: always; }
+small { color: #64747a; }
+</style>
+</head>
+<body>
+<h1>SMALL MAZE</h1>
+<div class="subtitle">Guide technique — grandes lignes de conception et de déploiement</div>
+<p><small>Projet réalisé en C avec SDL2, sockets TCP, SQLite, pthreads et libsodium.</small></p>
+
+<div class="box"><strong>Résumé :</strong> SMALL MAZE est un jeu de labyrinthe graphique connecté. Le client affiche le jeu et collecte uniquement les informations locales autorisées par le joueur. Le serveur centralise les comptes, les sessions, les joueurs connectés et l’historique des parties.</div>
+
+<h2>1. Organisation du projet</h2>
+<pre>SMALL_MAZE/
+├── client/
+│   ├── vari.c          Jeu SDL2, interface et niveaux
+│   ├── net_client.c    Connexion TCP et protocole client
+│   └── net_client.h
+├── server/
+│   └── server.c        Serveur TCP, comptes et base SQLite
+├── bin/                Exécutables générés
+├── Makefile            Compilation locale
+├── Dockerfile          Image du serveur pour Render
+└── README.md           Guide d’installation et déploiement</pre>
+
+<h2>2. Architecture générale</h2>
+<p>Le programme est séparé en deux processus :</p>
+<table><tr><th>Composant</th><th>Responsabilité</th></tr>
+<tr><td>Client SDL2</td><td>Fenêtres, menus, labyrinthe, déplacements, collisions, rendu, saisie clavier et consentement utilisateur.</td></tr>
+<tr><td>Serveur TCP</td><td>Authentification, sessions, heartbeat, compteur de joueurs, IP distante, scores et historique.</td></tr>
+<tr><td>SQLite</td><td>Stockage des utilisateurs, sessions, scores, parties et informations réseau partagées.</td></tr></table>
+<p>Le client se connecte au serveur, envoie des commandes texte terminées par <code>\n</code>, puis lit les réponses sans bloquer la boucle graphique.</p>
+
+<h2>3. Cycle de démarrage</h2>
+<ol>
+<li>Le serveur ouvre SQLite et crée les tables manquantes.</li>
+<li>Il écoute sur une adresse et un port TCP.</li>
+<li>Le client initialise SDL2 et affiche l’écran de connexion.</li>
+<li>Le joueur choisit <strong>LOG IN</strong> ou <strong>SIGN UP</strong>.</li>
+<li>Le client envoie <code>LOGIN utilisateur motdepasse</code> ou <code>REGISTER ...</code>.</li>
+<li>Le serveur vérifie les données, crée une session et renvoie le nombre de joueurs connectés.</li>
+<li>Le client affiche ensuite le menu des trois parties.</li>
+</ol>
+
+<h2>4. Authentification et sécurité</h2>
+<p>Les mots de passe ne sont jamais enregistrés en clair. Le serveur utilise libsodium et <strong>Argon2id</strong> via <code>crypto_pwhash_str</code>. Les requêtes SQLite utilisent des paramètres liés afin d’éviter les injections SQL.</p>
+<p>Le serveur applique également :</p>
+<ul><li>validation des identifiants et mots de passe ;</li><li>limitation des tentatives d’authentification ;</li><li>expiration des sessions sans heartbeat ;</li><li>effacement des buffers contenant les mots de passe ;</li><li>permissions restrictives pour la base SQLite.</li></ul>
+<div class="box"><strong>Limite actuelle :</strong> les échanges TCP ne sont pas chiffrés par TLS. Le projet doit donc être utilisé sur un réseau de confiance ou évoluer vers TLS/WebSocket avant une exposition publique.</div>
+
+<h2>5. Protocole réseau</h2>
+<table><tr><th>Commande</th><th>Rôle</th></tr>
+<tr><td><code>REGISTER</code></td><td>Créer un compte et ouvrir une session.</td></tr>
+<tr><td><code>LOGIN</code></td><td>Vérifier un compte et ouvrir une session.</td></tr>
+<tr><td><code>STATS</code></td><td>Heartbeat et récupération du nombre de joueurs/comptes.</td></tr>
+<tr><td><code>INFO</code></td><td>Récupérer l’IP vue par le serveur et les informations locales partagées.</td></tr>
+<tr><td><code>PLAYERS</code></td><td>Récupérer la liste des joueurs actuellement connectés.</td></tr>
+<tr><td><code>DEVICE</code></td><td>Envoyer la MAC et le système après consentement.</td></tr>
+<tr><td><code>SCORE</code></td><td>Enregistrer une partie terminée.</td></tr>
+<tr><td><code>LOGOUT</code></td><td>Fermer proprement la session.</td></tr></table>
+
+<div class="pagebreak"></div>
+<h2>6. Boucle de jeu et collisions</h2>
+<p>La boucle utilise un pas fixe de 16 ms, soit environ 60 mises à jour par seconde. Cela rend les déplacements plus réguliers, même si le rendu graphique varie légèrement.</p>
+<p>Les murs et le joueur utilisent des rectangles pour les collisions AABB :</p>
+<pre>collision = a.x &lt; b.x + b.width
+         &amp;&amp; a.x + a.width &gt; b.x
+         &amp;&amp; a.y &lt; b.y + b.height
+         &amp;&amp; a.y + a.height &gt; b.y;</pre>
+<p>Le rendu est arrondi et décoratif, mais la collision reste volontairement rectangulaire. Cela sépare la précision du gameplay de l’apparence visuelle.</p>
+
+<h2>7. Progression et niveaux</h2>
+<table><tr><th>Niveau</th><th>Caractéristiques</th><th>Déblocage</th></tr>
+<tr><td>Partie 1</td><td>Initiation, vitesse réduite, cinq vies.</td><td>Accessible après connexion.</td></tr>
+<tr><td>Partie 2</td><td>Vitesse élevée, deux vies et chronomètre.</td><td>Victoire de la partie 1.</td></tr>
+<tr><td>Partie 3</td><td>Une vie, temps limité et obstacle mobile.</td><td>Victoire de la partie 2.</td></tr></table>
+<p>Le déblocage est géré dans l’interface SDL2. Le joueur n’a plus besoin de passer un niveau en ajoutant un argument au terminal.</p>
+
+<h2>8. Rendu graphique</h2>
+<p>Les murs sont dessinés avec une fonction de rectangle arrondi basée sur des lignes horizontales et un calcul de rayon. Les pièces sont des cercles remplis avec un halo sombre et un reflet blanc. Leur couleur dépend de leur position dans le parcours.</p>
+<p>Le personnage change de couleur, de visière et de vitesse selon le niveau. Le rendu utilise SDL2 sans SDL_ttf : le texte est produit par une petite police bitmap 5×7 intégrée au code.</p>
+
+<h2>9. Informations réseau et système</h2>
+<p>L’adresse IP affichée est celle que le serveur voit sur la connexion TCP. Si client et serveur tournent sur la même machine avec <code>127.0.0.1</code>, l’adresse affichée est logiquement localhost.</p>
+<p>La MAC n’est pas transportée automatiquement par TCP. Le client lit l’interface locale, demande une confirmation avec la touche <code>M</code>, puis envoie uniquement l’information acceptée. La touche <code>E</code> ouvre un explorateur limité aux noms et dates de modification des dossiers du Bureau.</p>
+
+<h2>10. Compilation et lancement</h2>
+<pre>sudo apt install build-essential libsdl2-dev libsodium-dev libsqlite3-dev pkg-config
+make -B
+
+# Terminal 1
+./bin/server
+
+# Terminal 2
+./bin/vari</pre>
+
+<h2>11. Déploiement Docker/Render</h2>
+<p>Le <code>Dockerfile</code> installe les dépendances, compile le serveur et utilise automatiquement la variable <code>PORT</code> fournie par Render. La base peut être placée sur un disque persistant monté sur <code>/var/data</code>.</p>
+<pre>docker build -t small-maze-server .
+docker run --rm -p 5555:5555 -e PORT=5555 small-maze-server</pre>
+<p>Render est adapté à la compilation et à l’exécution du conteneur, mais le client actuel utilise du TCP brut. Un Web Service Render public expose principalement HTTP. Pour une connexion Internet directe depuis le client SDL, il faut utiliser un hébergeur TCP/VPS ou convertir le protocole en WebSocket/HTTPS.</p>
+
+<h2>12. Vérifications et évolutions</h2>
+<ul><li>Tester plusieurs clients simultanément.</li><li>Ajouter TLS ou WebSocket avant une exposition publique.</li><li>Ajouter des tests unitaires pour collisions et validation réseau.</li><li>Rendre la progression persistante par utilisateur.</li><li>Ajouter un vrai classement dans l’interface.</li></ul>
+
+<p><small>Document généré pour le projet SMALL MAZE.</small></p>
+</body>
+</html>
