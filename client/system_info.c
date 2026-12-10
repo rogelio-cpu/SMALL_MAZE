@@ -3,6 +3,12 @@
 #endif
 #include "system_info.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <iphlpapi.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
@@ -10,8 +16,12 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/utsname.h>
+#endif
+#include <stdlib.h>
+#include <stdio.h>
 
 /* /sys/class/net/<interface>/address contient la MAC de l'interface (Linux) */
+#ifndef _WIN32
 static bool read_mac(const char *iface, char *out, size_t outn) {
     if (strchr(iface, '/') || strstr(iface, "..")) return false;
     char path[96], buf[64];
@@ -30,9 +40,40 @@ static bool read_mac(const char *iface, char *out, size_t outn) {
     fclose(f);
     return ok;
 }
+#endif
 
 bool sysinfo_collect(SystemInfo *s, int sock_fd) {
     memset(s, 0, sizeof *s);
+
+#ifdef _WIN32
+    struct sockaddr_in me;
+    int ml = sizeof me;
+    if (sock_fd < 0 || getsockname((SOCKET)sock_fd, (struct sockaddr *)&me, &ml) != 0 || me.sin_family != AF_INET)
+        return false;
+    if (!inet_ntop(AF_INET, &me.sin_addr, s->local_ip, sizeof s->local_ip)) return false;
+    snprintf(s->os, sizeof s->os, "Windows");
+
+    ULONG size = 0;
+    GetAdaptersAddresses(AF_INET, 0, NULL, NULL, &size);
+    IP_ADAPTER_ADDRESSES *list = malloc(size);
+    if (!list) return false;
+    if (GetAdaptersAddresses(AF_INET, 0, NULL, list, &size) != NO_ERROR) { free(list); return false; }
+    for (IP_ADAPTER_ADDRESSES *a = list; a; a = a->Next) {
+        for (IP_ADAPTER_UNICAST_ADDRESS *u = a->FirstUnicastAddress; u; u = u->Next) {
+            struct sockaddr_in *sa = (struct sockaddr_in *)u->Address.lpSockaddr;
+            if (sa->sin_family == AF_INET && sa->sin_addr.s_addr == me.sin_addr.s_addr && a->PhysicalAddressLength >= 6) {
+                snprintf(s->iface, sizeof s->iface, "%ls", a->FriendlyName);
+                snprintf(s->mac, sizeof s->mac, "%02X:%02X:%02X:%02X:%02X:%02X",
+                         a->PhysicalAddress[0], a->PhysicalAddress[1], a->PhysicalAddress[2],
+                         a->PhysicalAddress[3], a->PhysicalAddress[4], a->PhysicalAddress[5]);
+                free(list);
+                return true;
+            }
+        }
+    }
+    free(list);
+    return false;
+#else
 
     /* systeme : "Linux <version du noyau>", limite a 31 caracteres et aux caracteres que le
      * serveur accepte (lettres, chiffres, espace . - _ +) */
@@ -71,4 +112,5 @@ bool sysinfo_collect(SystemInfo *s, int sock_fd) {
 
     /* 3. MAC de cette interface */
     return read_mac(s->iface, s->mac, sizeof s->mac);
+#endif
 }

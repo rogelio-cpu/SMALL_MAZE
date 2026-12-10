@@ -1,5 +1,23 @@
 #include "net_client.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <io.h>
+#define close closesocket
+#define read _read
+#define MSG_NOSIGNAL 0
+#define MSG_DONTWAIT 0
+#define O_NOFOLLOW 0
+#define O_CLOEXEC 0
+#define poll WSAPoll
+#ifndef POLLIN
+#define POLLIN POLLRDNORM
+#endif
+#ifndef POLLOUT
+#define POLLOUT POLLWRNORM
+#endif
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -13,7 +31,16 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include <stdio.h>
 #include <unistd.h>
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define AUTH_TIMEOUT_MS 5000
 
@@ -23,20 +50,40 @@ static void wipe(void *p, size_t n) {
 }
 
 static long long now_ms(void) {
+#ifdef _WIN32
+    return (long long)GetTickCount64();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
 }
 
 bool net_is_open(const NetClient *n) { return n->fd >= 0; }
 
 static void set_blocking(int fd, bool blocking) {
+#ifdef _WIN32
+    u_long mode = blocking ? 0 : 1;
+    ioctlsocket((SOCKET)fd, FIONBIO, &mode);
+#else
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl < 0) return;
     fcntl(fd, F_SETFL, blocking ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK));
+#endif
 }
 
 bool net_connect(NetClient *n, const char *host, int port, int timeout_ms, char *err, size_t errn) {
+#ifdef _WIN32
+    static bool winsock_ready;
+    if (!winsock_ready) {
+        WSADATA data;
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+            snprintf(err, errn, "ERREUR WINSOCK");
+            return false;
+        }
+        winsock_ready = true;
+    }
+#endif
     char portStr[16];
     struct addrinfo hints, *res = NULL;
     snprintf(portStr, sizeof portStr, "%d", port);
@@ -49,7 +96,13 @@ bool net_connect(NetClient *n, const char *host, int port, int timeout_ms, char 
         return false;
     }
 
+#ifdef _WIN32
+    SOCKET sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    int fd = (int)sock;
+    if (sock == INVALID_SOCKET) fd = -1;
+#else
     int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+#endif
     if (fd < 0) {
         freeaddrinfo(res);
         snprintf(err, errn, "ERREUR RESEAU");
@@ -61,12 +114,20 @@ bool net_connect(NetClient *n, const char *host, int port, int timeout_ms, char 
     freeaddrinfo(res);
 
     bool ok = (rc == 0);
+#ifdef _WIN32
+    if (rc == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+#else
     if (rc < 0 && errno == EINPROGRESS) {
+#endif
         struct pollfd p = {fd, POLLOUT, 0};
         if (poll(&p, 1, timeout_ms) == 1) {
             int soerr = 0;
             socklen_t sl = sizeof soerr;
+#ifdef _WIN32
+            getsockopt((SOCKET)fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl);
+#else
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl);
+#endif
             ok = (soerr == 0);
         }
     }
@@ -78,7 +139,11 @@ bool net_connect(NetClient *n, const char *host, int port, int timeout_ms, char 
 
     set_blocking(fd, true);
     int one = 1;
+#ifdef _WIN32
+    setsockopt((SOCKET)fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+#else
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#endif
     n->fd = fd;
     n->len = 0;
     return true;

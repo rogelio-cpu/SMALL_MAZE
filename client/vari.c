@@ -25,6 +25,10 @@
 #include <time.h>
 #include <math.h>
 
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#endif
+
 #include <SDL2/SDL.h>
 
 #include "net_client.h"
@@ -1268,7 +1272,11 @@ static void drawFiles(SDL_Renderer *r, int mx, int my) {
             drawText(r, 430, y, 2, tmp, TEXT_COLOR);
             time_t t = (time_t)it->mtime;
             struct tm tmv;
+#ifdef _WIN32
+            localtime_s(&tmv, &t);
+#else
             localtime_r(&t, &tmv);
+#endif
             strftime(tmp, sizeof tmp, "%Y-%m-%d", &tmv);
             drawText(r, 550, y, 2, tmp, TEXT_COLOR);
         }

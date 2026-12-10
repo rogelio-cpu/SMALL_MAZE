@@ -4,6 +4,37 @@
 #include "desktop_explorer.h"
 #include "file_export.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+bool desk_locate(char *out, size_t outn) {
+    const char *home = getenv("USERPROFILE");
+    char path[512];
+    if (!home) return false;
+    snprintf(path, sizeof path, "%s\\Desktop", home);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return false;
+    snprintf(out, outn, "%s", path);
+    return true;
+}
+
+/* Le client Windows peut se connecter et jouer ; l'exploration du Bureau
+ * reste desactivee tant que son implementation native n'est pas activee. */
+bool desk_scan(DeskListing *l) { (void)l; return false; }
+size_t desk_build_payload(const DeskListing *l, char *out, size_t outn) { (void)l; (void)out; (void)outn; return 0; }
+int desk_selected_count(const DeskListing *l) { (void)l; return 0; }
+bool desk_prepare_destination(const char *input, char *out, size_t outn, char *err, size_t errn) {
+    (void)input; (void)out; (void)outn;
+    snprintf(err, errn, "EXPORT WINDOWS NON DISPONIBLE");
+    return false;
+}
+void desk_export_selected(const DeskListing *l, const char *dest, int *ok, int *fail) {
+    (void)l; (void)dest; *ok = 0; *fail = 0;
+}
+
+#else
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -184,3 +215,4 @@ void desk_export_selected(const DeskListing *l, const char *dest, int *ok, int *
         else (*fail)++;
     }
 }
+#endif

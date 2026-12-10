@@ -4,6 +4,25 @@
 
 #include "file_export.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+int copy_one_file(const char *source_dir, const char *destination_dir, const char *filename) {
+    char src[MAX_PATH * 2], dst[MAX_PATH * 2];
+    if (!filename || !*filename || strchr(filename, '\\') || strchr(filename, '/') ||
+        !strcmp(filename, ".") || !strcmp(filename, "..")) return -1;
+    snprintf(src, sizeof src, "%s\\%s", source_dir, filename);
+    snprintf(dst, sizeof dst, "%s\\%s", destination_dir, filename);
+    DWORD attrs = GetFileAttributesA(src);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+    if (!CopyFileA(src, dst, TRUE)) return -1;
+    printf("[OK] Fichier exporté : %s\n", filename);
+    return 0;
+}
+
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -106,3 +125,4 @@ cleanup:
         printf("[OK] Fichier exporté : %s\n", filename);
     return result;
 }
+#endif

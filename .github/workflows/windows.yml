@@ -21,8 +21,7 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-toolchain
             mingw-w64-ucrt-x86_64-SDL2
-            mingw-w64-ucrt-x86_64-sqlite3
-            mingw-w64-ucrt-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-pkgconf
             zip
 
       - name: Build Windows executables
@@ -31,15 +30,13 @@ jobs:
           gcc -std=gnu11 -Wall -Wextra -O2 -Wno-format-truncation \
             client/vari.c client/net_client.c client/system_info.c \
             client/desktop_explorer.c client/file_export.c \
-            -o bin/vari.exe $(pkg-config --cflags --libs sdl2) -lm -lws2_32
-          gcc -std=gnu11 -Wall -Wextra -O2 -Wno-format-truncation \
-            server/server.c -o bin/server.exe -lsqlite3 -lsodium -lpthread -lws2_32
+            -o bin/vari.exe -I/ucrt64/include -L/ucrt64/lib -lmingw32 \
+            -lSDL2main -lSDL2 -lm -lws2_32 -liphlpapi
 
       - name: Bundle runtime DLLs
         run: |
           mkdir -p release
           cp bin/vari.exe release/
-          cp bin/server.exe release/
           for exe in release/*.exe; do
             ldd "$exe" | awk '/=> \/ucrt64\/bin\// {print $3}' | while read dll; do
               test -f "$dll" && cp -n "$dll" release/ || true
