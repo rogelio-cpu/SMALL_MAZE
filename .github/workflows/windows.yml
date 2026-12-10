@@ -12,17 +12,17 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-SDL2
-            mingw-w64-x86_64-sqlite3
-            mingw-w64-x86_64-libsodium
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-libsodium
             zip
 
       - name: Build Windows executables
@@ -41,7 +41,7 @@ jobs:
           cp bin/vari.exe release/
           cp bin/server.exe release/
           for exe in release/*.exe; do
-            ldd "$exe" | awk '/=> \/mingw64\/bin\// {print $3}' | while read dll; do
+            ldd "$exe" | awk '/=> \/ucrt64\/bin\// {print $3}' | while read dll; do
               test -f "$dll" && cp -n "$dll" release/ || true
             done
           done
