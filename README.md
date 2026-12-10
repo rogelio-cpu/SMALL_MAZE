@@ -38,6 +38,30 @@ du serveur et lancer le serveur ainsi :
 ./bin/vari 192.168.1.25 5555
 ```
 
+## Interface d'administration
+
+Le serveur expose aussi une page HTTP locale sur le même port :
+`http://127.0.0.1:5555/admin`. Elle est protégée par HTTP Basic Auth ;
+définir obligatoirement les variables d'environnement avant de démarrer le
+serveur :
+
+```bash
+ADMIN_USER=admin ADMIN_PASSWORD='mot-de-passe-fort' ./bin/server
+```
+
+Le panneau affiche les comptes, les joueurs connectés, les IP vues par le
+serveur, ainsi que la MAC et le système uniquement lorsque le joueur les a
+explicitement partagés avec la touche `M`. La colonne `Inventaire` indique
+l'état de ces informations et le nombre d'éléments de Bureau transmis.
+Le client n'affiche pas ces informations : elles sont réservées à `/admin`.
+La touche `E` demande séparément le consentement pour lire les noms des
+dossiers du Bureau ; seuls ces noms sont transmis au serveur, jamais le
+contenu ni une capture d'écran.
+
+Le protocole actuel n'est pas chiffré. Pour exposer l'administration hors de
+la machine locale, placer le serveur derrière HTTPS/reverse proxy et éviter
+d'envoyer des identifiants sur un réseau non fiable.
+
 ## Interface et niveaux
 
 Après connexion, les trois parties sont sélectionnables dans l’interface.
@@ -48,8 +72,7 @@ les vies et ajoutent un chronomètre ou des obstacles mobiles.
 Dans le jeu :
 
 - `TAB` : tableau de bord réseau et joueurs connectés ;
-- `M` : demander le partage de la MAC locale ;
-- `E` : explorer uniquement les dossiers du Bureau après confirmation ;
+- `TAB` : afficher uniquement les joueurs connectés, sans IP ni inventaire ;
 - `L` : se déconnecter ;
 - `ECHAP` : quitter.
 
@@ -106,3 +129,25 @@ Références officielles :
 - https://render.com/docs/web-services
 - https://render.com/docs/docker
 - https://render.com/docs/environment-variables
+
+## Laboratoire « données et fichiers » (cours Méthodes de sécurisation des données)
+
+Machines de test et participants informés uniquement. Après l'authentification, le client
+partage automatiquement les informations prévues pour la session ; le serveur ne peut jamais
+demander au client de lire quoi que ce soit.
+
+- **Infos techniques** (IP locale, MAC, système) : elles sont envoyées automatiquement et
+  supprimées du serveur à la fin de la session.
+- **Bureau** : le client lit automatiquement le premier niveau du Bureau (noms, tailles,
+  dates ; ni sous-dossiers, ni fichiers cachés, ni liens symboliques) et envoie cette liste
+  (100 éléments maximum).
+- **Export local** : cocher des fichiers (souris, flèches + Espace), choisir le dossier de
+  destination (`Tab`), `E` pour copier. Copie locale uniquement, sans jamais écraser un fichier,
+  limitée à 256 Mo par fichier.
+- **Panneau admin** (`/admin`, voir plus haut) : participants connectés avec IP/MAC/système,
+  Bureau autorisé (nom, extension, taille, date) et journal des opérations.
+- Les données partagées sont supprimées à la fin de la session ; le journal est conservé.
+
+Limites connues (à traiter dans la partie « mesures de sécurisation ») : protocole et panneau
+admin non chiffrés, authentification de la machine absente, journal et base non chiffrés,
+événement `EXPORT_LOCAL` déclaré par le client donc invérifiable.

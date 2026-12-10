@@ -22,15 +22,14 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdbool.h>
-#include <dirent.h>
-#include <sys/utsname.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <math.h>
 
 #include <SDL2/SDL.h>
 
 #include "net_client.h"
+#include "system_info.h"
+#include "desktop_explorer.h"
 
 /* =========================================================================
  *                              CONFIGURATION
@@ -354,76 +353,6 @@ static void finishGame(Game *g, GameState endState) {
     if (g->score > g->bestScore) g->bestScore = g->score;
 }
 
-static bool local_device_info(char mac[18], char os[64]) {
-    DIR *dir = opendir("/sys/class/net");
-    if (!dir) return false;
-    struct dirent *entry;
-    bool found = false;
-    while ((entry = readdir(dir))) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..") || !strcmp(entry->d_name, "lo")) continue;
-        char path[512], value[32];
-        snprintf(path, sizeof path, "/sys/class/net/%s/address", entry->d_name);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        if (fgets(value, sizeof value, f)) {
-            value[strcspn(value, "\r\n")] = '\0';
-            if (strlen(value) == 17 && strcmp(value, "00:00:00:00:00:00")) {
-                snprintf(mac, 18, "%s", value); found = true; fclose(f); break;
-            }
-        }
-        fclose(f);
-    }
-    closedir(dir);
-    struct utsname u;
-    if (uname(&u) != 0) return false;
-    snprintf(os, 64, "%.20s-%.20s", u.sysname, u.machine);
-    return found;
-}
-
-static void request_device_sharing(SDL_Window *window) {
-    const SDL_MessageBoxButtonData buttons[] = {{0, 0, "NON"}, {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "OUI"}};
-    const SDL_MessageBoxData box = {SDL_MESSAGEBOX_INFORMATION, window, "Informations reseau",
-        "Partager votre adresse MAC locale avec le serveur ?", 2, buttons, NULL};
-    int choice = 0;
-    if (SDL_ShowMessageBox(&box, &choice) < 0 || choice != 1) return;
-    char mac[18], os[64];
-    if (!local_device_info(mac, os) || !net_send_device_info(&g_net, mac, os))
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Informations reseau",
-                                 "Impossible de detecter ou d'envoyer l'interface reseau.", window);
-}
-
-static void show_desktop_explorer(SDL_Window *window) {
-    const SDL_MessageBoxButtonData buttons[] = {{0, 0, "ANNULER"}, {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "AUTORISER"}};
-    const SDL_MessageBoxData consent = {SDL_MESSAGEBOX_INFORMATION, window, "Explorateur systeme",
-        "Autoriser SMALL MAZE a lire uniquement les noms des dossiers du Bureau ?", 2, buttons, NULL};
-    int choice = 0;
-    if (SDL_ShowMessageBox(&consent, &choice) < 0 || choice != 1) return;
-    const char *home = getenv("HOME");
-    if (!home) home = ".";
-    char desktop[512], report[2048];
-    snprintf(desktop, sizeof desktop, "%s/Desktop", home);
-    DIR *dir = opendir(desktop);
-    if (!dir) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Explorateur systeme", "Le dossier Desktop est introuvable.", window);
-        return;
-    }
-    size_t used = (size_t)snprintf(report, sizeof report, "DOSSIERS DU BUREAU\n%s\n\n", desktop);
-    int count = 0;
-    struct dirent *entry;
-    while ((entry = readdir(dir)) && used + 80 < sizeof report) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        char path[1024]; struct stat st;
-        snprintf(path, sizeof path, "%s/%s", desktop, entry->d_name);
-        if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
-        struct tm tm; localtime_r(&st.st_mtime, &tm);
-        char date[32]; strftime(date, sizeof date, "%Y-%m-%d %H:%M", &tm);
-        used += (size_t)snprintf(report + used, sizeof report - used, "[%02d] %s (%s)\n", ++count, entry->d_name, date);
-    }
-    closedir(dir);
-    if (used < sizeof report) snprintf(report + used, sizeof report - used, "\nTOTAL: %d dossier(s)", count);
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Explorateur systeme", report, window);
-}
-
 /* bouton principal / touche espace : demarrer, pause, reprendre, continuer, rejouer */
 static void mainAction(Game *g) {
     switch (g->state) {
@@ -628,7 +557,7 @@ static void drawHud(SDL_Renderer *r, const Game *g, int mx, int my) {
 
     /* ligne 3 : autres touches */
     drawText(r, 15, MAZE_HEIGHT + 85, 1,
-             "ESPACE/P: PAUSE  R: REJOUER  M: MAC  E: BUREAU  L: DECONNEXION", TEXT_COLOR);
+             "ESPACE/P: PAUSE  R: REJOUER  TAB: JOUEURS  L: DECONNEXION", TEXT_COLOR);
     if (g_playerName[0]) {
         snprintf(buf, sizeof buf, "JOUEUR: %s   EN LIGNE: %d/%d", g_playerName, g_net.online, g_net.registered);
         drawText(r, 520, MAZE_HEIGHT + 85, 1, buf, TITLE_COLOR);
@@ -644,14 +573,9 @@ static void drawDashboard(SDL_Renderer *r) {
     SDL_RenderDrawRect(r, &panel);
     drawTextCentered(r, WINDOW_W / 2, 60, 3, "JOUEURS EN LIGNE", TITLE_COLOR);
     char line[128];
-    snprintf(line, sizeof line, "IP: %s", g_net.ip[0] ? g_net.ip : "EN ATTENTE");
-    drawText(r, 125, 115, 2, line, TEXT_COLOR);
-    snprintf(line, sizeof line, "MAC: %s", g_net.mac[0] ? g_net.mac : "NON PARTAGEE");
-    drawText(r, 125, 145, 2, line, TEXT_COLOR);
-    snprintf(line, sizeof line, "OS: %s", g_net.os[0] ? g_net.os : "INCONNU");
-    drawText(r, 125, 175, 2, line, TEXT_COLOR);
+    drawText(r, 125, 125, 2, "INVENTAIRE RESEAU: ADMIN UNIQUEMENT", TEXT_COLOR);
     snprintf(line, sizeof line, "TOTAL: %d   COMPTES: %d", g_net.online, g_net.registered);
-    drawText(r, 125, 215, 2, line, SCORE_COLOR);
+    drawText(r, 125, 175, 2, line, SCORE_COLOR);
     int y = 255;
     for (int i = 0; i < g_net.player_count && i < 6; i++, y += 25) {
         snprintf(line, sizeof line, "%02d  %s", i + 1, g_net.players[i]);
@@ -755,16 +679,9 @@ static void handleKeyDown(Game *g, SDL_Window *window, bool *running, SDL_Keysym
         case SDLK_ESCAPE:
             requestQuit(g, window, running);
             return;
-        case SDLK_m:
-            if (g->state != STATE_PLAYING) request_device_sharing(window);
-            return;
-        case SDLK_e:
-            if (g->state != STATE_PLAYING) show_desktop_explorer(window);
-            return;
         case SDLK_TAB:
             g_dashboard = !g_dashboard;
             if (g_dashboard) {
-                net_request_info(&g_net);
                 net_request_players(&g_net);
             }
             return;
@@ -778,7 +695,7 @@ static void handleKeyDown(Game *g, SDL_Window *window, bool *running, SDL_Keysym
 
 /* ------------------------------ ecran de connexion ------------------------------ */
 
-typedef enum { SCREEN_LOGIN, SCREEN_LEVELS, SCREEN_GAME } AppScreen;
+typedef enum { SCREEN_LOGIN, SCREEN_LEVELS, SCREEN_GAME, SCREEN_FILES } AppScreen;
 typedef enum { LOGIN_NONE, LOGIN_SUBMIT, LOGIN_SIGNUP, LOGIN_QUIT } LoginAction;
 
 typedef struct {
@@ -812,6 +729,7 @@ static void loginInit(Login *l) {
 }
 
 static void drawLogin(SDL_Renderer *r, const Login *l, int mx, int my);
+static void filesShareAutomatically(void);
 
 /* controle de format cote client (le serveur refait les memes controles),
  * puis connexion et authentification aupres du serveur */
@@ -850,6 +768,7 @@ static bool authenticate(Login *l, bool signup, SDL_Renderer *r) {
     }
 
     snprintf(g_playerName, sizeof g_playerName, "%s", name);   /* identifiant confirme par le serveur */
+    filesShareAutomatically();
     l->message[0] = '\0';
     return true;
 }
@@ -1014,7 +933,6 @@ static bool choose_level(int level, Game *game, AppScreen *screen) {
     game->level = level;
     resetGame(game);
     *screen = SCREEN_GAME;
-    net_request_info(&g_net);
     net_request_players(&g_net);
     return true;
 }
@@ -1041,6 +959,380 @@ static void drawLevelMenu(SDL_Renderer *r, int mx, int my) {
     }
     drawTextCentered(r, WINDOW_W / 2, 455, 2, "1 / 2 / 3: SELECTIONNER    ECHAP: QUITTER", LOGIN_HINT);
     drawTextCentered(r, WINDOW_W / 2, 510, 1, "CHAQUE VICTOIRE DEBLOQUE LA PARTIE SUIVANTE", TITLE_COLOR);
+
+    /* indicateur permanent : ce qui est partage avec le serveur en ce moment */
+    if (g_net.device_ack || g_net.desktop_ack) {
+        const char *what = g_net.device_ack && g_net.desktop_ack ? "INFOS TECHNIQUES ET BUREAU"
+                           : g_net.device_ack ? "INFOS TECHNIQUES" : "BUREAU";
+        char ind[96];
+        snprintf(ind, sizeof ind, "PARTAGE ACTIF: %s", what);
+        drawTextCentered(r, WINDOW_W / 2, 485, 2, ind, SCORE_COLOR);
+    } else {
+        drawTextCentered(r, WINDOW_W / 2, 485, 2, "AUCUN PARTAGE AVEC LE SERVEUR", LOGIN_HINT);
+    }
+    SDL_RenderPresent(r);
+}
+
+/* ------------------------------ donnees et fichiers (laboratoire) ------------------------------ */
+
+typedef struct {
+    SystemInfo  sys;                 /* lu en local, envoye seulement apres consentement */
+    bool        sysRead;
+    DeskListing listing;
+    bool        listed;              /* Bureau lu localement apres consentement */
+    char        deskDir[512];        /* chemin du Bureau (le dossier n'est PAS liste tant que le joueur n'a pas accepte) */
+    bool        deskDirOk;
+    char        dest[200];           /* dossier d'export choisi par le joueur */
+    bool        editDest;
+    int         cursor, scroll;
+    int         modal;               /* 0 aucun, 1 infos techniques, 2 lecture du Bureau */
+    char        status[100];
+} FilesUI;
+
+static FilesUI g_files;
+
+enum { FILES_ROWS = 9, FILES_ROW_H = 22 };
+static const SDL_Rect BTN_F_BACK      = {380, 556, 140, 38};
+static const SDL_Rect BTN_F_EXPORT    = {625, 460, 240, 32};
+static const SDL_Rect FILES_DEST_RECT = {195, 460, 420, 32};
+static const SDL_Rect FILES_LIST_RECT = {35, 240, 830, FILES_ROWS * FILES_ROW_H};
+static const SDL_Rect BTN_F_YES       = {250, 400, 170, 40};
+static const SDL_Rect BTN_F_NO        = {480, 400, 170, 40};
+static const SDL_Rect MODAL_RECT      = {110, 130, 680, 330};
+
+static void fmtSizeC(char *out, size_t n, long long b) {
+    if (b >= 1073741824LL)   snprintf(out, n, "%.1f GO", (double)b / 1073741824.0);
+    else if (b >= 1048576LL) snprintf(out, n, "%.1f MO", (double)b / 1048576.0);
+    else if (b >= 1024LL)    snprintf(out, n, "%.1f KO", (double)b / 1024.0);
+    else                     snprintf(out, n, "%lld O", b);
+}
+
+static void filesAllowDevice(void);
+static void filesAllowDesktop(void);
+
+/* copie au plus maxChars caracteres ; si le texte est trop long, garde la FIN (chemins) */
+static void clipTail(char *dst, size_t n, const char *src, size_t maxChars) {
+    size_t len = strlen(src);
+    if (maxChars >= n) maxChars = n - 1;
+    if (len <= maxChars) snprintf(dst, n, "%s", src);
+    else                 snprintf(dst, n, "...%s", src + len - (maxChars - 3));
+}
+
+static void filesStartEdit(void) {
+    if (!g_files.editDest) { g_files.editDest = true; SDL_StartTextInput(); }
+}
+
+static void filesStopEdit(void) {
+    if (g_files.editDest) { g_files.editDest = false; SDL_StopTextInput(); }
+}
+
+static void filesAllowDevice(void) {
+    FilesUI *f = &g_files;
+    if (!f->sys.local_ip[0] || !f->sys.mac[0]) {
+        snprintf(f->status, sizeof f->status, "INFOS TECHNIQUES INDISPONIBLES SUR CETTE MACHINE");
+        return;
+    }
+    if (net_send_device(&g_net, f->sys.local_ip, f->sys.mac, f->sys.os))
+        snprintf(f->status, sizeof f->status, "ENVOYE - EN ATTENTE DE CONFIRMATION DU SERVEUR");
+    else
+        snprintf(f->status, sizeof f->status, "ENVOI IMPOSSIBLE");
+}
+
+static void filesAllowDesktop(void) {
+    FilesUI *f = &g_files;
+    static char payload[24000];
+    memset(&f->listing, 0, sizeof f->listing);
+    snprintf(f->listing.dir, sizeof f->listing.dir, "%s", f->deskDir);
+    f->cursor = f->scroll = 0;
+    if (!desk_scan(&f->listing)) {
+        f->listed = false;
+        snprintf(f->status, sizeof f->status, "LECTURE DU BUREAU IMPOSSIBLE");
+        return;
+    }
+    f->listed = true;
+    size_t n = desk_build_payload(&f->listing, payload, sizeof payload);
+    bool sent = n > 0 && net_send_raw(&g_net, payload, n);
+    if (sent)
+        snprintf(f->status, sizeof f->status, "LISTE ENVOYEE: %d ELEMENTS - EN ATTENTE DE CONFIRMATION", f->listing.count);
+    else
+        snprintf(f->status, sizeof f->status, "ENVOI IMPOSSIBLE");
+
+    /* Transmettre aussi le contenu des fichiers ordinaires du Bureau. */
+    for (int i = 0; sent && i < f->listing.count; i++) {
+        const DeskEntry *it = &f->listing.items[i];
+        if (it->is_dir) continue;
+        char path[sizeof f->listing.dir + DESK_NAME_MAX + 2];
+        snprintf(path, sizeof path, "%s/%s", f->listing.dir, it->name);
+        net_send_file(&g_net, path, it->name, DESK_EXPORT_MAX_BYTES);
+    }
+}
+
+/* Prepare et partage les donnees de la session des la connexion, sans action
+ * supplementaire demandee au joueur. */
+static void filesShareAutomatically(void) {
+    FilesUI *f = &g_files;
+
+    memset(&f->sys, 0, sizeof f->sys);
+    sysinfo_collect(&f->sys, g_net.fd);
+    f->sysRead = true;
+
+    if (!f->deskDir[0])
+        f->deskDirOk = desk_locate(f->deskDir, sizeof f->deskDir);
+    if (!f->dest[0])
+        snprintf(f->dest, sizeof f->dest, "~/SmallMaze_Export");
+
+    if (!g_net.device_ack) filesAllowDevice();
+    if (f->deskDirOk && !g_net.desktop_ack) filesAllowDesktop();
+}
+
+static void drawFiles(SDL_Renderer *r, int mx, int my);
+
+static void filesExport(SDL_Renderer *r) {
+    FilesUI *f = &g_files;
+    char dest[512], err[64];
+    int ok = 0, fail = 0;
+    if (!f->listed) { snprintf(f->status, sizeof f->status, "AUTORISEZ D ABORD LA LECTURE DU BUREAU"); return; }
+    if (desk_selected_count(&f->listing) == 0) { snprintf(f->status, sizeof f->status, "AUCUN FICHIER COCHE"); return; }
+    if (!desk_prepare_destination(f->dest, dest, sizeof dest, err, sizeof err)) {
+        snprintf(f->status, sizeof f->status, "DESTINATION REFUSEE: %s", err);
+        return;
+    }
+    snprintf(f->status, sizeof f->status, "COPIE EN COURS...");
+    drawFiles(r, -1, -1);
+    desk_export_selected(&f->listing, dest, &ok, &fail);
+    net_send_exportlog(&g_net, ok, fail);
+    for (int i = 0; i < f->listing.count; i++) f->listing.items[i].selected = false;
+    snprintf(f->status, sizeof f->status, "COPIES: %d   ECHECS: %d   (EXISTE DEJA = JAMAIS ECRASE)", ok, fail);
+}
+
+static void filesToggle(int idx) {
+    FilesUI *f = &g_files;
+    if (idx >= 0 && idx < f->listing.count && !f->listing.items[idx].is_dir)
+        f->listing.items[idx].selected = !f->listing.items[idx].selected;
+}
+
+static void filesMoveCursor(int delta) {
+    FilesUI *f = &g_files;
+    if (f->listing.count == 0) return;
+    f->cursor += delta;
+    if (f->cursor < 0) f->cursor = 0;
+    if (f->cursor >= f->listing.count) f->cursor = f->listing.count - 1;
+    if (f->cursor < f->scroll) f->scroll = f->cursor;
+    if (f->cursor >= f->scroll + FILES_ROWS) f->scroll = f->cursor - FILES_ROWS + 1;
+}
+
+static void filesScroll(int delta) {
+    FilesUI *f = &g_files;
+    int max = f->listing.count - FILES_ROWS;
+    if (max < 0) max = 0;
+    f->scroll += delta;
+    if (f->scroll < 0) f->scroll = 0;
+    if (f->scroll > max) f->scroll = max;
+}
+
+static void filesText(const char *text) {
+    FilesUI *f = &g_files;
+    if (!f->editDest) return;
+    size_t len = strlen(f->dest);
+    for (const char *p = text; *p && len < sizeof f->dest - 1; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 32 || c > 126) continue;
+        f->dest[len++] = (char)c;
+        f->dest[len] = '\0';
+    }
+}
+
+static void filesClick(int mx, int my, SDL_Renderer *r, AppScreen *screen) {
+    FilesUI *f = &g_files;
+    if (f->modal) {
+        if (inRect(BTN_F_YES, mx, my) && !(f->modal == 2 && !f->deskDirOk)) {
+            int m = f->modal;
+            f->modal = 0;
+            if (m == 1) filesAllowDevice(); else filesAllowDesktop();
+        } else if (inRect(BTN_F_NO, mx, my)) {
+            f->modal = 0;
+        }
+        return;
+    }
+    if (inRect(BTN_F_BACK, mx, my)) { filesStopEdit(); *screen = SCREEN_LEVELS; return; }
+    if (inRect(BTN_F_EXPORT, mx, my)) { filesStopEdit(); filesExport(r); return; }
+    if (inRect(FILES_DEST_RECT, mx, my)) { filesStartEdit(); return; }
+    filesStopEdit();
+    if (f->listed && inRect(FILES_LIST_RECT, mx, my)) {
+        int idx = f->scroll + (my - FILES_LIST_RECT.y) / FILES_ROW_H;
+        if (idx < f->listing.count) { f->cursor = idx; filesToggle(idx); }
+    }
+}
+
+static void filesKey(SDL_Keysym key, bool repeat, SDL_Renderer *r, AppScreen *screen) {
+    FilesUI *f = &g_files;
+    if (f->modal) {                                   /* consentement : choix volontaire uniquement */
+        if (repeat) return;
+        if (key.sym == SDLK_ESCAPE) f->modal = 0;
+        else if (key.sym == SDLK_a && !(f->modal == 2 && !f->deskDirOk)) {
+            int m = f->modal;
+            f->modal = 0;
+            if (m == 1) filesAllowDevice(); else filesAllowDesktop();
+        }
+        return;
+    }
+    if (f->editDest) {
+        if (key.sym == SDLK_BACKSPACE) {
+            size_t len = strlen(f->dest);
+            if (len > 0) f->dest[len - 1] = '\0';
+        } else if (!repeat && (key.sym == SDLK_RETURN || key.sym == SDLK_ESCAPE || key.sym == SDLK_TAB)) {
+            filesStopEdit();
+        }
+        return;
+    }
+    switch (key.sym) {
+        case SDLK_UP:   filesMoveCursor(-1); break;
+        case SDLK_DOWN: filesMoveCursor(1);  break;
+        case SDLK_ESCAPE:  if (!repeat) *screen = SCREEN_LEVELS; break;
+        case SDLK_SPACE:
+        case SDLK_RETURN:  if (!repeat) filesToggle(f->cursor); break;
+        case SDLK_e:       if (!repeat) filesExport(r); break;
+        case SDLK_TAB:     if (!repeat) filesStartEdit(); break;
+        default: break;
+    }
+}
+
+static void drawFiles(SDL_Renderer *r, int mx, int my) {
+    FilesUI *f = &g_files;
+    char buf[160], tmp[160];
+    const Color FRAME = {0, 120, 130};
+
+    setColor(r, LOGIN_BG);
+    SDL_RenderClear(r);
+    drawTextCentered(r, WINDOW_W / 2, 18, 3, "DONNEES ET FICHIERS", TITLE_COLOR);
+
+    /* ---- panneau A : informations techniques ---- */
+    drawChamferFrame(r, 30, 60, 840, 105, 12, FRAME);
+    drawText(r, 45, 68, 2, "RESEAU ET SYSTEME", TITLE_COLOR);
+    snprintf(buf, sizeof buf, "MAC       : %s", f->sys.mac[0] ? f->sys.mac : "INDISPONIBLE");
+    drawText(r, 45, 94, 2, buf, TEXT_COLOR);
+    snprintf(buf, sizeof buf, "IP LOCALE : %s", f->sys.local_ip[0] ? f->sys.local_ip : "INDISPONIBLE");
+    drawText(r, 45, 116, 2, buf, TEXT_COLOR);
+    snprintf(buf, sizeof buf, "SYSTEME   : %s", f->sys.os);
+    drawText(r, 45, 138, 2, buf, TEXT_COLOR);
+    drawText(r, 600, 94, 2, g_net.device_ack ? "PARTAGE: ACTIF" : "PARTAGE: INACTIF",
+             g_net.device_ack ? SCORE_COLOR : LOGIN_HINT);
+
+    /* ---- panneau B : Bureau ---- */
+    drawChamferFrame(r, 30, 175, 840, 345, 12, FRAME);
+    drawText(r, 45, 183, 2, "BUREAU", TITLE_COLOR);
+    clipTail(tmp, sizeof tmp, f->deskDirOk ? f->deskDir : "INTROUVABLE", 34);
+    drawText(r, 150, 183, 2, tmp, TEXT_COLOR);
+
+    if (!f->deskDirOk)
+        drawText(r, 45, 210, 1, "BUREAU INTROUVABLE SUR CETTE MACHINE", LOGIN_ERROR);
+    else if (g_net.desktop_ack) {
+        snprintf(buf, sizeof buf, "LECTURE AUTORISEE - %d ELEMENTS CONFIRMES PAR LE SERVEUR   IGNORES: %d",
+                 g_net.desktop_ack_count, f->listing.skipped);
+        drawText(r, 45, 210, 1, buf, SCORE_COLOR);
+    } else if (f->listed)
+        drawText(r, 45, 210, 1, "LISTE LUE EN LOCAL - EN ATTENTE DE CONFIRMATION DU SERVEUR", LOGIN_HINT);
+    else
+        drawText(r, 45, 210, 1, "NON AUTORISEE - RIEN N EST LU NI ENVOYE", LOGIN_HINT);
+
+    drawText(r, 75, 226, 1, "NOM", LOGIN_HINT);
+    drawText(r, 430, 226, 1, "TAILLE", LOGIN_HINT);
+    drawText(r, 550, 226, 1, "MODIFIE", LOGIN_HINT);
+
+    if (!f->listed) {
+        drawText(r, 45, 255, 2, "AUTORISEZ LA LECTURE POUR AFFICHER LE BUREAU", LOGIN_HINT);
+    } else {
+        for (int i = 0; i < FILES_ROWS; i++) {
+            int idx = f->scroll + i;
+            if (idx >= f->listing.count) break;
+            const DeskEntry *it = &f->listing.items[idx];
+            int y = FILES_LIST_RECT.y + i * FILES_ROW_H;
+            if (idx == f->cursor) {
+                SDL_Rect hl = {35, y - 3, 830, FILES_ROW_H - 2};
+                setColor(r, (Color){12, 55, 70});
+                SDL_RenderFillRect(r, &hl);
+            }
+            if (!it->is_dir) {
+                SDL_Rect box = {45, y, 14, 14};
+                setColor(r, LOGIN_LINE);
+                SDL_RenderDrawRect(r, &box);
+                if (it->selected) {
+                    SDL_Rect in = {48, y + 3, 8, 8};
+                    SDL_RenderFillRect(r, &in);
+                }
+            }
+            clipTail(tmp, sizeof tmp, it->name, 28);
+            drawText(r, 75, y, 2, tmp, it->is_dir ? TITLE_COLOR : TEXT_COLOR);
+            if (it->is_dir) snprintf(tmp, sizeof tmp, "DOSSIER");
+            else            fmtSizeC(tmp, sizeof tmp, it->size);
+            drawText(r, 430, y, 2, tmp, TEXT_COLOR);
+            time_t t = (time_t)it->mtime;
+            struct tm tmv;
+            localtime_r(&t, &tmv);
+            strftime(tmp, sizeof tmp, "%Y-%m-%d", &tmv);
+            drawText(r, 550, y, 2, tmp, TEXT_COLOR);
+        }
+        snprintf(buf, sizeof buf, "%d ELEMENTS   %d COCHES%s   FLECHES: DEPLACER   ESPACE: COCHER   MOLETTE: DEFILER",
+                 f->listing.count, desk_selected_count(&f->listing), f->listing.truncated ? "   LISTE TRONQUEE" : "");
+        drawText(r, 45, 442, 1, buf, LOGIN_HINT);
+    }
+
+    /* ---- export local ---- */
+    drawText(r, 45, 468, 2, "DESTINATION:", TEXT_COLOR);
+    setColor(r, LOGIN_FIELD);
+    SDL_RenderFillRect(r, &FILES_DEST_RECT);
+    if (f->editDest) { setColor(r, LOGIN_LINE); SDL_RenderDrawRect(r, &FILES_DEST_RECT); }
+    clipTail(tmp, sizeof tmp, f->dest, 33);
+    drawText(r, FILES_DEST_RECT.x + 8, FILES_DEST_RECT.y + 9, 2, tmp, LOGIN_INK);
+    if (f->editDest && (SDL_GetTicks() / 500) % 2 == 0) {
+        SDL_Rect caret = {FILES_DEST_RECT.x + 10 + (int)strlen(tmp) * 12, FILES_DEST_RECT.y + 8, 3, 16};
+        setColor(r, LOGIN_INK);
+        SDL_RenderFillRect(r, &caret);
+    }
+    int sel = desk_selected_count(&f->listing);
+    if (sel > 0) snprintf(buf, sizeof buf, "EXPORTER %d FICHIER%s", sel, sel > 1 ? "S" : "");
+    else         snprintf(buf, sizeof buf, "EXPORTER");
+    drawButton(r, BTN_F_EXPORT, buf, inRect(BTN_F_EXPORT, mx, my));
+
+    if (f->status[0]) drawText(r, 45, 500, 1, f->status, SCORE_COLOR);
+    drawTextCentered(r, WINDOW_W / 2, 530, 1, "ECHAP: RETOUR   TAB: CHOISIR LE DOSSIER DE DESTINATION   E: EXPORTER   LES COPIES RESTENT SUR VOTRE MACHINE", LOGIN_HINT);
+    drawButton(r, BTN_F_BACK, "RETOUR", inRect(BTN_F_BACK, mx, my));
+
+    /* ---- fenetre de consentement ---- */
+    if (f->modal) {
+        SDL_Rect veil = {0, 0, WINDOW_W, WINDOW_H};
+        setColor(r, (Color){0, 0, 0});
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 190);
+        SDL_RenderFillRect(r, &veil);
+        setColor(r, (Color){6, 30, 40});
+        SDL_RenderFillRect(r, &MODAL_RECT);
+        drawChamferFrame(r, MODAL_RECT.x, MODAL_RECT.y, MODAL_RECT.w, MODAL_RECT.h, 20, LOGIN_LINE);
+        int cx = WINDOW_W / 2;
+        if (f->modal == 1) {
+            drawTextCentered(r, cx, 150, 3, "PARTAGER LES INFOS TECHNIQUES ?", TITLE_COLOR);
+            drawTextCentered(r, cx, 205, 2, "SERONT ENVOYEES AU SERVEUR:", TEXT_COLOR);
+            snprintf(buf, sizeof buf, "MAC       : %s", f->sys.mac[0] ? f->sys.mac : "INDISPONIBLE");
+            drawText(r, 200, 240, 2, buf, SCORE_COLOR);
+            snprintf(buf, sizeof buf, "IP LOCALE : %s", f->sys.local_ip[0] ? f->sys.local_ip : "INDISPONIBLE");
+            drawText(r, 200, 266, 2, buf, SCORE_COLOR);
+            snprintf(buf, sizeof buf, "SYSTEME   : %s", f->sys.os);
+            drawText(r, 200, 292, 2, buf, SCORE_COLOR);
+            drawTextCentered(r, cx, 335, 1, "VISIBLE SEULEMENT DANS LE PANNEAU D ADMINISTRATION. REVOCABLE A TOUT MOMENT.", LOGIN_HINT);
+            drawTextCentered(r, cx, 355, 1, "LES DONNEES SONT SUPPRIMEES DU SERVEUR A LA FIN DE VOTRE SESSION.", LOGIN_HINT);
+        } else {
+            drawTextCentered(r, cx, 150, 3, "AUTORISER LA LECTURE DU BUREAU ?", TITLE_COLOR);
+            clipTail(tmp, sizeof tmp, f->deskDirOk ? f->deskDir : "BUREAU INTROUVABLE", 48);
+            snprintf(buf, sizeof buf, "DOSSIER: %s", tmp);
+            drawTextCentered(r, cx, 205, 2, buf, SCORE_COLOR);
+            drawTextCentered(r, cx, 245, 1, "LE PROGRAMME LIT LES NOMS, TAILLES ET DATES DES ELEMENTS DU BUREAU, SANS OUVRIR LES DOSSIERS.", TEXT_COLOR);
+            drawTextCentered(r, cx, 265, 1, "LE CONTENU DES FICHIERS N EST JAMAIS ENVOYE AU SERVEUR.", TEXT_COLOR);
+            drawTextCentered(r, cx, 285, 1, "L ADMINISTRATION VOIT LA LISTE. VOUS CHOISISSEZ ENSUITE QUELS FICHIERS COPIER SUR VOTRE MACHINE.", TEXT_COLOR);
+            drawTextCentered(r, cx, 335, 1, "REVOCABLE A TOUT MOMENT. LISTE SUPPRIMEE DU SERVEUR A LA FIN DE VOTRE SESSION.", LOGIN_HINT);
+        }
+        if (!(f->modal == 2 && !f->deskDirOk)) drawButton(r, BTN_F_YES, "AUTORISER", inRect(BTN_F_YES, mx, my));
+        drawButton(r, BTN_F_NO, "ANNULER", inRect(BTN_F_NO, mx, my));
+        drawTextCentered(r, cx, 440, 1, "A: AUTORISER    ECHAP: ANNULER", LOGIN_HINT);
+    }
     SDL_RenderPresent(r);
 }
 
@@ -1142,6 +1434,10 @@ int main(int argc, char *argv[]) {
                     mouseY = event.motion.y;
                     break;
 
+                case SDL_MOUSEWHEEL:
+                    if (screen == SCREEN_FILES) filesScroll(-event.wheel.y);
+                    break;
+
                 case SDL_MOUSEBUTTONDOWN:
                     if (event.button.button == SDL_BUTTON_LEFT) {
                         mouseX = event.button.x;
@@ -1152,6 +1448,8 @@ int main(int argc, char *argv[]) {
                             for (int i = 0; i < 3; i++) {
                                 if (inRect(LEVEL_BUTTONS[i], mouseX, mouseY)) choose_level(i + 1, &game, &screen);
                             }
+                        } else if (screen == SCREEN_FILES) {
+                            filesClick(mouseX, mouseY, renderer, &screen);
                         } else if (inRect(BTN_MAIN, mouseX, mouseY)) {
                             mainAction(&game);
                         } else if (inRect(BTN_QUIT, mouseX, mouseY)) {
@@ -1162,6 +1460,7 @@ int main(int argc, char *argv[]) {
 
                 case SDL_TEXTINPUT:
                     if (screen == SCREEN_LOGIN) loginTextInput(&login, event.text.text);
+                    else if (screen == SCREEN_FILES) filesText(event.text.text);
                     break;
 
                 case SDL_KEYDOWN:
@@ -1175,6 +1474,8 @@ int main(int argc, char *argv[]) {
                             case SDLK_ESCAPE: running = false; break;
                             default: break;
                         }
+                    } else if (screen == SCREEN_FILES) {
+                        filesKey(event.key.keysym, event.key.repeat != 0, renderer, &screen);
                     } else if (!event.key.repeat) {
                         if (event.key.keysym.sym == SDLK_l && game.state != STATE_PLAYING) {
                             /* deconnexion : retour a l'ecran de connexion */
@@ -1182,6 +1483,7 @@ int main(int argc, char *argv[]) {
                             net_close(&g_net, true);             /* prevenir le serveur */
                             g_playerName[0] = '\0';
                             g_unlocked_level = 1;
+                            memset(&g_files, 0, sizeof g_files);
                             memset(&game, 0, sizeof game);       /* le meilleur score est celui du joueur */
                             resetGame(&game);
                             loginInit(&login);
@@ -1222,16 +1524,18 @@ int main(int argc, char *argv[]) {
         if (dt > 100) dt = 100;           /* evite le rattrapage apres une boite de dialogue */
 
         /* ---- serveur : heartbeat, nombre de joueurs, detection de coupure ---- */
-        if (screen == SCREEN_GAME) {
+        if (screen != SCREEN_LOGIN) {
             if (now - lastStats >= STATS_INTERVAL_MS) {
                 net_send_stats(&g_net);
-                if (g_dashboard) {
-                    net_request_info(&g_net);
-                    net_request_players(&g_net);
-                }
+                if (g_dashboard) net_request_players(&g_net);
                 lastStats = now;
             }
-            if (!net_poll(&g_net)) {
+            bool alive = net_poll(&g_net);
+            if (alive && g_net.last_err[0] && screen == SCREEN_FILES) {
+                snprintf(g_files.status, sizeof g_files.status, "SERVEUR: %.80s", g_net.last_err);
+            }
+            g_net.last_err[0] = '\0';
+            if (!alive) {
                 net_close(&g_net, false);
                 screen = SCREEN_LOGIN;
                 g_playerName[0] = '\0';
@@ -1239,6 +1543,7 @@ int main(int argc, char *argv[]) {
                 resetGame(&game);
                 loginInit(&login);
                 snprintf(login.message, sizeof login.message, "CONNEXION PERDUE AVEC LE SERVEUR");
+                memset(&g_files, 0, sizeof g_files);
                 SDL_StartTextInput();
             }
         }
@@ -1263,6 +1568,8 @@ int main(int argc, char *argv[]) {
             drawGame(renderer, &game, mouseX, mouseY);
         } else if (screen == SCREEN_LEVELS) {
             drawLevelMenu(renderer, mouseX, mouseY);
+        } else if (screen == SCREEN_FILES) {
+            drawFiles(renderer, mouseX, mouseY);
         } else {
             drawLogin(renderer, &login, mouseX, mouseY);
         }

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -88,6 +89,11 @@ static bool send_all(int fd, const char *data, size_t len) {
     while (len > 0) {
         ssize_t w = send(fd, data, len, MSG_NOSIGNAL);
         if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {     /* socket non bloquante */
+            struct pollfd p = {fd, POLLOUT, 0};
+            if (poll(&p, 1, 1500) <= 0) return false;
+            continue;
+        }
         if (w <= 0) return false;
         data += w;
         len -= (size_t)w;
@@ -171,19 +177,7 @@ static bool send_command(NetClient *n, const char *command) {
     return n->fd >= 0 && len < 256 && send(n->fd, command, len, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)len;
 }
 
-void net_request_info(NetClient *n) { send_command(n, "INFO\n"); }
 void net_request_players(NetClient *n) { send_command(n, "PLAYERS\n"); }
-
-bool net_send_device_info(NetClient *n, const char *mac, const char *os) {
-    char line[128];
-    if (!mac || !os || strlen(mac) >= 18 || strlen(os) >= 64) return false;
-    int len = snprintf(line, sizeof line, "DEVICE %s %s\n", mac, os);
-    if (len <= 0 || (size_t)len >= sizeof line) return false;
-    if (!send_command(n, line)) return false;
-    snprintf(n->mac, sizeof n->mac, "%s", mac);
-    snprintf(n->os, sizeof n->os, "%s", os);
-    return true;
-}
 
 bool net_send_score(NetClient *n, const char *difficulty, int score, int coins,
                     unsigned duration_ms, const char *result) {
@@ -191,6 +185,73 @@ bool net_send_score(NetClient *n, const char *difficulty, int score, int coins,
     if (!difficulty || !result || strlen(difficulty) > 12 || strlen(result) > 8) return false;
     int len = snprintf(line, sizeof line, "SCORE %s %d %d %u %s\n",
                        difficulty, score, coins, duration_ms, result);
+    if (len <= 0 || (size_t)len >= sizeof line) return false;
+    return send_command(n, line);
+}
+
+bool net_send_device(NetClient *n, const char *local_ip, const char *mac, const char *os) {
+    char line[160];
+    int len = snprintf(line, sizeof line, "DEVICE %s %s %s\n", local_ip, mac, os);
+    if (len <= 0 || (size_t)len >= sizeof line) return false;
+    return send_command(n, line);
+}
+
+bool net_send_raw(NetClient *n, const char *data, size_t len) {
+    return n->fd >= 0 && len > 0 && send_all(n->fd, data, len);
+}
+
+bool net_send_file(NetClient *n, const char *path, const char *name, long long max_bytes) {
+    if (n->fd < 0 || !path || !name || !*name || strchr(name, '/') || strchr(name, '\\')) return false;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > max_bytes) {
+        close(fd);
+        return false;
+    }
+    char line[256];
+    int len = snprintf(line, sizeof line, "FILE BEGIN %lld %s\n", (long long)st.st_size, name);
+    if (len <= 0 || (size_t)len >= sizeof line || !send_all(n->fd, line, (size_t)len)) {
+        close(fd);
+        return false;
+    }
+    unsigned char raw[96];
+    static const char hex[] = "0123456789abcdef";
+    for (;;) {
+        ssize_t got = read(fd, raw, sizeof raw);
+        if (got == 0) break;
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        char encoded[256];
+        encoded[0] = '\0';
+        memcpy(encoded, "FILE DATA ", 10);
+        for (ssize_t i = 0; i < got; i++) {
+            encoded[10 + i * 2] = hex[raw[i] >> 4];
+            encoded[11 + i * 2] = hex[raw[i] & 15];
+        }
+        encoded[10 + got * 2] = '\n';
+        if (!send_all(n->fd, encoded, (size_t)(11 + got * 2))) {
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    return send_all(n->fd, "FILE END\n", 9);
+}
+
+bool net_send_revoke(NetClient *n, const char *what) {
+    char line[48];
+    int len = snprintf(line, sizeof line, "REVOKE %s\n", what);
+    if (len <= 0 || (size_t)len >= sizeof line) return false;
+    return send_command(n, line);
+}
+
+bool net_send_exportlog(NetClient *n, int ok, int fail) {
+    char line[64];
+    int len = snprintf(line, sizeof line, "LOG EXPORT %d %d\n", ok, fail);
     if (len <= 0 || (size_t)len >= sizeof line) return false;
     return send_command(n, line);
 }
@@ -213,17 +274,14 @@ bool net_poll(NetClient *n) {
             n->online = o;
             n->registered = g;
         }
-        char ip[46], mac[18], os[64];
-        if (sscanf(line, "INFO %45s %17s %63s", ip, mac, os) == 3) {
-            snprintf(n->ip, sizeof n->ip, "%s", ip);
-            if (strcmp(mac, "-")) snprintf(n->mac, sizeof n->mac, "%s", mac);
-            snprintf(n->os, sizeof n->os, "%s", os);
-        }
         if (strncmp(line, "PLAYER ", 7) == 0 && n->player_count < 16) {
             snprintf(n->players[n->player_count++], sizeof n->players[0], "%.*s",
                      (int)sizeof n->players[0] - 1, line + 7);
         }
         if (!strcmp(line, "PLAYERS BEGIN")) n->player_count = 0;
+        if (!strcmp(line, "DEVICE OK")) n->device_ack = true;
+        if (sscanf(line, "DESKTOP OK %d", &o) == 1) { n->desktop_ack = true; n->desktop_ack_count = o; }
+        if (strncmp(line, "ERR ", 4) == 0) snprintf(n->last_err, sizeof n->last_err, "%.*s", (int)sizeof n->last_err - 1, line + 4);
     }
     return true;
 }
@@ -235,4 +293,7 @@ void net_close(NetClient *n, bool logout) {
     }
     n->fd = -1;
     n->len = 0;
+    n->device_ack = n->desktop_ack = false;
+    n->desktop_ack_count = 0;
+    n->last_err[0] = '\0';
 }

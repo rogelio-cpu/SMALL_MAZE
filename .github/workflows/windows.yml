@@ -1,0 +1,53 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-sqlite3
+            mingw-w64-x86_64-libsodium
+            zip
+
+      - name: Build Windows executables
+        run: |
+          mkdir -p bin
+          gcc -std=gnu11 -Wall -Wextra -O2 -Wno-format-truncation \
+            client/vari.c client/net_client.c client/system_info.c \
+            client/desktop_explorer.c client/file_export.c \
+            -o bin/vari.exe $(pkg-config --cflags --libs sdl2) -lm -lws2_32
+          gcc -std=gnu11 -Wall -Wextra -O2 -Wno-format-truncation \
+            server/server.c -o bin/server.exe -lsqlite3 -lsodium -lpthread -lws2_32
+
+      - name: Bundle runtime DLLs
+        run: |
+          mkdir -p release
+          cp bin/vari.exe release/
+          cp bin/server.exe release/
+          for exe in release/*.exe; do
+            ldd "$exe" | awk '/=> \/mingw64\/bin\// {print $3}' | while read dll; do
+              test -f "$dll" && cp -n "$dll" release/ || true
+            done
+          done
+          zip -r small-maze-windows-x64.zip release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: small-maze-windows-x64
+          path: small-maze-windows-x64.zip
